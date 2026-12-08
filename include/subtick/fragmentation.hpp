@@ -117,6 +117,20 @@ public:
             state.received_count = 0;
             state.received_mask.assign(h.total_fragments, false);
             state.chunks.resize(h.total_fragments);
+        } else if (h.total_fragments != state.total_fragments || h.total_size != state.total_size) {
+            // A fragment arrived whose header disagrees with the assembly already
+            // in progress for this message_id (e.g. message_id reuse/collision, a
+            // corrupted packet, or a malicious peer). Trusting it would index
+            // received_mask/chunks with bounds from a different-sized message and
+            // corrupt memory, so reject it instead of acting on it.
+            return std::nullopt;
+        }
+
+        // Defensive bounds check: even with the consistency check above, never
+        // trust fragment_index against containers sized for a *different*
+        // assembly without re-validating it against the state we're about to use.
+        if (h.fragment_index >= state.received_mask.size()) {
+            return std::nullopt;
         }
 
         state.last_updated_us = now_us;
