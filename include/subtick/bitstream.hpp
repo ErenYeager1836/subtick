@@ -46,13 +46,19 @@ public:
 
     void write_bool(bool val) { write_bits(val ? 1 : 0, 1); }
 
-    // Quantized float compression: saves 32-bit floats in arbitrary bit-width
+    // Quantized float compression: saves 32-bit floats in arbitrary bit-width.
+    // NaN encodes as min_val and +/-inf clamp to the range. The scaling runs in double:
+    // in float, 0xFFFFFFFF rounds up to 2^32 and the cast to uint32_t was undefined.
     void write_quantized_float(float val, float min_val, float max_val, int num_bits) {
-        float clamped = std::clamp(val, min_val, max_val);
-        float normalized = (clamped - min_val) / (max_val - min_val);
-        uint32_t max_int = (num_bits == 32) ? 0xFFFFFFFF : ((1U << num_bits) - 1);
-        uint32_t quantized = static_cast<uint32_t>(std::round(normalized * max_int));
-        write_bits(quantized, num_bits);
+        if (num_bits <= 0 || num_bits > 32 || !(max_val > min_val)) return;
+        const double max_int = (num_bits == 32) ? 4294967295.0 : static_cast<double>((1U << num_bits) - 1);
+        double normalized = 0.0;
+        if (!std::isnan(val)) {
+            const float clamped = std::clamp(val, min_val, max_val);
+            normalized = (static_cast<double>(clamped) - min_val) / (static_cast<double>(max_val) - min_val);
+        }
+        const double scaled = std::clamp(std::round(normalized * max_int), 0.0, max_int);
+        write_bits(static_cast<uint32_t>(scaled), num_bits);
     }
 
     void write_bytes(std::span<const uint8_t> data) {
@@ -137,10 +143,11 @@ public:
     bool read_bool() { return read_bits(1) != 0; }
 
     float read_quantized_float(float min_val, float max_val, int num_bits) {
-        uint32_t quantized = read_bits(num_bits);
-        uint32_t max_int = (num_bits == 32) ? 0xFFFFFFFF : ((1U << num_bits) - 1);
-        float normalized = static_cast<float>(quantized) / static_cast<float>(max_int);
-        return min_val + normalized * (max_val - min_val);
+        if (num_bits <= 0 || num_bits > 32) return min_val;
+        const uint32_t quantized = read_bits(num_bits);
+        const double max_int = (num_bits == 32) ? 4294967295.0 : static_cast<double>((1U << num_bits) - 1);
+        const double normalized = static_cast<double>(quantized) / max_int;
+        return static_cast<float>(min_val + normalized * (static_cast<double>(max_val) - min_val));
     }
 
     void align() {
