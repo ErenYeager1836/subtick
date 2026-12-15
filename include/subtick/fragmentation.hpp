@@ -13,6 +13,8 @@
 namespace subtick {
 
 inline constexpr size_t DEFAULT_FRAGMENT_SIZE = 1100; // Well below 1200 MTU
+// Upper bound on fragments per message, enforced by both sides (see Reassembler).
+inline constexpr uint16_t MAX_FRAGMENTS_PER_MESSAGE = 256;
 
 struct FragmentHeader {
     uint16_t message_id{0};
@@ -50,13 +52,16 @@ struct Fragment {
 class Fragmenter {
 public:
     explicit Fragmenter(size_t max_chunk_size = DEFAULT_FRAGMENT_SIZE)
-        : max_chunk_size_(max_chunk_size) {}
+        : max_chunk_size_(max_chunk_size == 0 ? 1 : max_chunk_size) {}
 
     std::vector<std::vector<uint8_t>> split(std::span<const uint8_t> payload, uint16_t message_id) const {
         std::vector<std::vector<uint8_t>> result;
         if (payload.empty()) return result;
 
         size_t total_fragments = (payload.size() + max_chunk_size_ - 1) / max_chunk_size_;
+        if (total_fragments > MAX_FRAGMENTS_PER_MESSAGE) {
+            return result;  // too large: the receiver would reject it anyway
+        }
         result.reserve(total_fragments);
 
         for (size_t i = 0; i < total_fragments; ++i) {
@@ -90,13 +95,20 @@ public:
         uint32_t total_size{0};
         uint16_t total_fragments{0};
         uint16_t received_count{0};
+        size_t received_bytes{0};
         uint64_t last_updated_us{0};
         std::vector<bool> received_mask;
         std::vector<std::vector<uint8_t>> chunks;
     };
 
+    // A single 11-byte fragment can claim 65535 fragments, and every message id can do
+    // so at once, so both are capped. 256 * 1100 bytes = 275 KB per message.
+    static constexpr size_t MAX_CONCURRENT_ASSEMBLIES = 64;
+
     explicit Reassembler(uint64_t timeout_us = 5'000'000) // 5 seconds expiration
         : timeout_us_(timeout_us) {}
+
+    [[nodiscard]] size_t active_assemblies() const { return assemblies_.size(); }
 
     // Ingests a raw fragment; returns complete payload if all fragments are present
     std::optional<std::vector<uint8_t>> ingest_fragment(std::span<const uint8_t> data) {
@@ -105,10 +117,23 @@ public:
         if (!opt_header) return std::nullopt;
 
         const auto& h = *opt_header;
+        if (h.total_fragments > MAX_FRAGMENTS_PER_MESSAGE || h.total_size == 0 ||
+            h.total_size < h.total_fragments) {
+            return std::nullopt;
+        }
         reader.align();
         std::vector<uint8_t> chunk(data.begin() + (reader.current_bit() / 8), data.end());
+        if (chunk.empty() || chunk.size() > h.total_size) {
+            return std::nullopt;
+        }
 
         uint64_t now_us = Clock::now_us();
+        if (assemblies_.find(h.message_id) == assemblies_.end()) {
+            cleanup_stale(now_us);
+            if (assemblies_.size() >= MAX_CONCURRENT_ASSEMBLIES) {
+                return std::nullopt;
+            }
+        }
         auto& state = assemblies_[h.message_id];
 
         if (state.total_fragments == 0) {
@@ -136,13 +161,22 @@ public:
         state.last_updated_us = now_us;
 
         if (!state.received_mask[h.fragment_index]) {
+            if (state.received_bytes + chunk.size() > state.total_size) {
+                assemblies_.erase(h.message_id);  // more data than the header promised
+                return std::nullopt;
+            }
             state.received_mask[h.fragment_index] = true;
+            state.received_bytes += chunk.size();
             state.chunks[h.fragment_index] = std::move(chunk);
             ++state.received_count;
         }
 
         // Check if all fragments arrived
         if (state.received_count == state.total_fragments) {
+            if (state.received_bytes != state.total_size) {
+                assemblies_.erase(h.message_id);
+                return std::nullopt;
+            }
             std::vector<uint8_t> complete;
             complete.reserve(state.total_size);
             for (auto& c : state.chunks) {
