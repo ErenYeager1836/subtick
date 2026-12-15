@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <functional>
+#include <set>
 
 namespace subtick {
 
@@ -31,6 +32,8 @@ struct ReliableMessage {
 
 class ReliabilitySystem {
 public:
+    static constexpr size_t MAX_OUT_OF_ORDER_MESSAGES = 65536;
+
     using AckCallback = std::function<void(uint16_t sequence, double rtt_ms)>;
     using LossCallback = std::function<void(uint16_t sequence)>;
 
@@ -43,6 +46,13 @@ public:
         header.sequence = local_sequence_++;
         header.ack = remote_ack_;
         header.ack_bitfield = received_buffer_.generate_ack_bitfield(remote_ack_);
+
+        // The slot we are about to reuse holds the packet sent SEQUENCE_BUFFER_SIZE
+        // sequences ago. If it was never acked, this is the last chance to count it.
+        const uint16_t evicted = static_cast<uint16_t>(header.sequence - SEQUENCE_BUFFER_SIZE);
+        if (const SentPacketRecord* old = sent_buffer_.find(evicted); old && !old->acknowledged) {
+            mark_lost(evicted, nullptr);
+        }
 
         // Record the sent packet for RTT and ACK tracking
         SentPacketRecord* record = sent_buffer_.insert(header.sequence);
@@ -110,9 +120,13 @@ public:
         SentPacketRecord* record = sent_buffer_.find(outgoing_sequence);
         uint16_t message_count = 0;
 
-        // Count how many fit in payload space
+        // Count how many fit: 2 bytes for the count, then id (4) + size (2) + data per
+        // message. Messages over 65535 bytes cannot be framed and must be fragmented.
+        size_t projected = writer.byte_size() + 2;
         for (const auto& msg : pending_messages_) {
-            if (writer.byte_size() + msg.data.size() + 6 > MAX_PAYLOAD_SIZE) break;
+            const size_t framed = 6 + msg.data.size();
+            if (msg.data.size() > 0xFFFF || projected + framed > MAX_PAYLOAD_SIZE) break;
+            projected += framed;
             ++message_count;
         }
 
@@ -150,9 +164,7 @@ public:
                 msg_data[b] = reader.read_u8();
             }
 
-            // Deduplicate: check if message was already delivered
-            if (!delivered_messages_.exists(static_cast<uint16_t>(msg_id & 0xFFFF))) {
-                delivered_messages_.insert(static_cast<uint16_t>(msg_id & 0xFFFF));
+            if (mark_delivered(msg_id)) {
                 received.push_back(std::move(msg_data));
             }
         }
@@ -199,19 +211,61 @@ private:
         }
     }
 
-    void detect_packet_losses(uint16_t latest_ack, LossCallback on_loss) {
-        // Any packet older than latest_ack by > 32 sequences is considered lost
-        if (latest_ack < 33) return;
-
-        uint16_t oldest_active = static_cast<uint16_t>(latest_ack - 33);
-        SentPacketRecord* record = sent_buffer_.find(oldest_active);
-        if (record && !record->acknowledged) {
-            ++stats_packets_lost_;
-            if (on_loss) {
-                on_loss(oldest_active);
-            }
-            sent_buffer_.remove(oldest_active);
+    // Message ids are delivered at most once. Ids below delivered_floor_ have all been
+    // delivered; ids above it that arrived early sit in delivered_ahead_ until the gap
+    // closes, so memory is bounded by the reordering gap, not by history.
+    bool mark_delivered(uint32_t msg_id) {
+        if (msg_id < delivered_floor_ || delivered_ahead_.count(msg_id) != 0) {
+            return false;
         }
+        // A peer that skips ids would otherwise grow the set without bound. Refusing
+        // the message is safe: the sender keeps resending until it is acked.
+        if (msg_id != delivered_floor_ && delivered_ahead_.size() >= MAX_OUT_OF_ORDER_MESSAGES) {
+            return false;
+        }
+        delivered_ahead_.insert(msg_id);
+        while (!delivered_ahead_.empty() && *delivered_ahead_.begin() == delivered_floor_) {
+            delivered_ahead_.erase(delivered_ahead_.begin());
+            ++delivered_floor_;
+        }
+        return true;
+    }
+
+    void mark_lost(uint16_t sequence, const LossCallback& on_loss) {
+        ++stats_packets_lost_;
+        if (on_loss) {
+            on_loss(sequence);
+        }
+        sent_buffer_.remove(sequence);
+    }
+
+    // A packet whose sequence is more than 32 behind the peer's latest ack can no
+    // longer be acknowledged by the bitfield, so it is lost. Every sequence between
+    // the last check and (latest_ack - 33) is examined, with wraparound-aware
+    // comparisons; the old code looked at one sequence per header and did nothing
+    // while latest_ack < 33.
+    void detect_packet_losses(uint16_t latest_ack, const LossCallback& on_loss) {
+        if (!sequence_less_than(latest_ack, local_sequence_)) {
+            return;  // ack for something we never sent: ignore
+        }
+        const uint16_t limit = static_cast<uint16_t>(latest_ack - 33);
+        if (sequence_greater_than(loss_check_next_, limit)) {
+            return;
+        }
+        if (sequence_difference(limit, loss_check_next_) >= SEQUENCE_BUFFER_SIZE) {
+            loss_check_next_ = static_cast<uint16_t>(limit - SEQUENCE_BUFFER_SIZE + 1);
+        }
+        for (;;) {
+            const SentPacketRecord* record = sent_buffer_.find(loss_check_next_);
+            if (record && !record->acknowledged) {
+                mark_lost(loss_check_next_, on_loss);
+            }
+            if (loss_check_next_ == limit) {
+                break;
+            }
+            ++loss_check_next_;
+        }
+        ++loss_check_next_;
     }
 
     void update_rtt(double rtt_sample_ms) {
@@ -232,10 +286,12 @@ private:
     uint16_t local_sequence_{0};
     uint16_t remote_ack_{0};
     uint32_t next_message_id_{1};
+    uint16_t loss_check_next_{0};
+    uint32_t delivered_floor_{1};
+    std::set<uint32_t> delivered_ahead_;
 
     SequenceBuffer<SentPacketRecord> sent_buffer_;
     SequenceBuffer<ReceivedPacketRecord> received_buffer_;
-    SequenceBuffer<uint8_t> delivered_messages_;
 
     std::deque<ReliableMessage> pending_messages_;
 
