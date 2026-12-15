@@ -7,19 +7,25 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test (${{ matrix.os }})
+    name: Build & Test (${{ matrix.os }}${{ matrix.cxx && format(', {0}', matrix.cxx) || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            cxx: clang++
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Configure CMake
-        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.cxx }}" ]; then export CXX=${{ matrix.cxx }}; fi
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 
       - name: Build All Targets
         run: cmake --build build --config Release
@@ -47,8 +53,8 @@ jobs:
       - name: Configure CMake with ASan/UBSan
         run: >
           cmake -B build-sanitizers -S . -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,float-cast-overflow"
 
       - name: Build All Targets
         run: cmake --build build-sanitizers -j

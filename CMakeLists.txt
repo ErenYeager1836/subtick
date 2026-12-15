@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(subtick VERSION 1.0.0 LANGUAGES CXX)
+project(subtick VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,8 @@ set(TEST_TARGETS
     test_lag_compensation
     test_prediction
     test_fragmentation
+    test_regressions
+    test_soak
 )
 
 foreach(TGT ${TEST_TARGETS})

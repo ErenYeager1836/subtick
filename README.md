@@ -14,7 +14,7 @@ Designed for real-time multiplayer games that require millisecond-accurate physi
 ## Key Features
 
 - **Lean 12-Byte Wire Header**: Magic Protocol ID (32-bit), Sequence (16-bit), Remote ACK (16-bit), and 32-bit ACK history bitfield.
-- **Sliding Window Reliability**: Zero-redundancy ACK tracking without TCP-like head-of-line blocking or redundant ACK round-trips.
+- **Sliding Window Reliability**: Every packet acks the last 33 packets it has seen, so acks survive loss without separate ack packets. Reliable messages ride along until acked and are delivered exactly once (not in order), without TCP-style head-of-line blocking.
 - **Microsecond Sub-Tick Queue**: Captures player actions at exact fractions within a server tick (`tick + fraction`).
 - **Server Lag Compensation ("Valve Time-Rewind")**: Server maintains rolling hitbox histories, rewinds entities to exact sub-tick timestamps, and performs 3D Ray-AABB intersection tests.
 - **Client Prediction & Rollback Reconciliation**: Predicts local movement instantaneously and automatically rolls back + re-simulates inputs upon authoritative server corrections.
@@ -36,7 +36,7 @@ Designed for real-time multiplayer games that require millisecond-accurate physi
        |
        +--> [1. Packet Framing]   : 12-byte wire header (Magic, Seq, Ack, 32-bit mask)
        |
-       +--> [2. Reliability Core] : Sliding window buffer + automatic message resends
+       +--> [2. Reliability Core] : Ack bitfield, loss detection, reliable messages
        |
        +--> [3. Network Simulator]: Virtual socket with packet drop, jitter & latency
        |
@@ -168,8 +168,8 @@ Running the multi-client simulation benchmark ([`examples/benchmark_server_clien
 |---|---|
 | **Server Simulation Ticks** | 128 ticks (authoritative 64-tick loop) |
 | **Sub-Tick Inputs Sent** | 1,024 inputs |
-| **Sub-Tick Inputs Processed** | 920 inputs (with loss recovery) |
-| **Smoothed RTT** | ~74 ms |
+| **Sub-Tick Inputs Received** | 896 inputs (inputs are unreliable; the rest were dropped or still in flight when the run ended) |
+| **Smoothed RTT** | ~59-61 ms (3 runs) |
 | **Uncompressed Full State** | 30,720 bytes |
 | **Delta Compressed State** | 13,312 bytes |
 | **Bandwidth Reduction** | **56.67% savings** |
@@ -188,7 +188,7 @@ cmake -B build -S .
 cmake --build build --config Release
 ```
 
-### Run All 9 Unit Tests
+### Run the Tests
 ```bash
 ctest --test-dir build -C Release --output-on-failure
 ```
@@ -201,6 +201,14 @@ ctest --test-dir build -C Release --output-on-failure
 # Linux
 ./build/benchmark_server_client
 ```
+
+`tests/test_soak.cpp` pushes 2,000 reliable messages through a link with 20% loss, 10% duplication and 10% reordering and checks each arrives exactly once and no packet exceeds 1,200 bytes. `tests/test_regressions.cpp` holds one test per bug fixed in v1.1 (see [CHANGELOG.md](CHANGELOG.md)). CI runs everything on Linux (GCC, Clang), macOS and Windows, and again under ASan + UBSan.
+
+---
+
+## Design
+
+[docs/DESIGN.md](docs/DESIGN.md) covers the wire format, how acks, loss detection and reliable messages work, the limits the receiver enforces against hostile peers, and what is not implemented.
 
 ---
 
